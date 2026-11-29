@@ -579,6 +579,45 @@ input[type=range]{cursor:pointer}
 .mint-links a{font-weight:800;font-size:14px}
 @media(max-width:640px){.auth-name{display:none}.auth-btn{padding:9px 11px;font-size:12.5px}}
 @media(max-width:480px){.lp-header-in{flex-wrap:wrap}.auth-menu{position:fixed;top:64px;right:12px;left:12px;width:auto}}
+
+/* ===== Entrance motion: soft fade + slight rise when a view is entered =====
+   The entrance script adds .anim-in to a view each time it is shown (first
+   load and every data-view change) and removes it once the motion settles,
+   so nothing here lingers to affect layout. The Studio canvas only fades
+   (no transform), so stage geometry and dragging are never touched. */
+@keyframes lofiRise{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:translateY(0)}}
+@keyframes lofiFadeIn{from{opacity:0}to{opacity:1}}
+body.anim-in .lp-header{animation:lofiFadeIn .4s ease-out both}
+.anim-in .lp-hero-in>div:first-child,
+#view-landing.anim-in>.lp-sec,
+#view-studio.anim-in .intro,
+#view-studio.anim-in .library,
+#view-studio.anim-in .inspector,
+#view-profile.anim-in .pf-back,
+#view-profile.anim-in .pf-page{animation:lofiRise .45s ease-out both}
+.anim-in .lp-meme,
+#view-studio.anim-in .canvas-area{animation:lofiFadeIn .45s ease-out both}
+#view-landing.anim-in>.lp-sec:nth-of-type(2){animation-delay:.05s}
+#view-landing.anim-in>.lp-sec:nth-of-type(3){animation-delay:.1s}
+#view-landing.anim-in>.lp-sec:nth-of-type(4){animation-delay:.15s}
+#view-landing.anim-in>.lp-sec:nth-of-type(5){animation-delay:.2s}
+#view-landing.anim-in>.lp-sec:nth-of-type(6){animation-delay:.25s}
+#view-studio.anim-in .library{animation-delay:.05s}
+#view-studio.anim-in .canvas-area{animation-delay:.1s}
+#view-studio.anim-in .inspector{animation-delay:.15s}
+#view-profile.anim-in .pf-page{animation-delay:.06s}
+/* Grouped items (cards, stats) trail in with a small stagger */
+.anim-in .show-grid>*,.anim-in .detail-grid>*,.anim-in .formula>*,
+.anim-in .gallery>.g-card,.anim-in .pf-stats>.stat{animation:lofiRise .4s ease-out both}
+.anim-in .show-grid>*:nth-child(2),.anim-in .detail-grid>*:nth-child(2),.anim-in .formula>*:nth-child(2),
+.anim-in .gallery>.g-card:nth-child(2),.anim-in .pf-stats>.stat:nth-child(2){animation-delay:.05s}
+.anim-in .show-grid>*:nth-child(3),.anim-in .detail-grid>*:nth-child(3),.anim-in .formula>*:nth-child(3),
+.anim-in .gallery>.g-card:nth-child(3),.anim-in .pf-stats>.stat:nth-child(3){animation-delay:.1s}
+.anim-in .show-grid>*:nth-child(4),.anim-in .detail-grid>*:nth-child(4),.anim-in .formula>*:nth-child(4),
+.anim-in .gallery>.g-card:nth-child(4){animation-delay:.15s}
+.anim-in .gallery>.g-card:nth-child(5){animation-delay:.2s}
+.anim-in .gallery>.g-card:nth-child(6){animation-delay:.25s}
+@media(prefers-reduced-motion:reduce){.anim-in *{animation:none!important}}
 </style>
 </head>
 <body>
@@ -625,6 +664,7 @@ input[type=range]{cursor:pointer}
     <div class="lp-hero-in">
       <div>
         <h1>Make Lofi <span class="nowrap-unit">memes. <span class="fast-block">Fast.</span></span></h1>
+        <p>Mint your best memes as NFTs on Sui.</p>
         <div class="lp-hero-btns">
           <a class="btn" href="/memestudio/studio" data-route="studio">Start making</a>
           <a class="btn ghost" href="/memestudio/" data-scroll="showcase">See featured designs</a>
@@ -4235,5 +4275,31 @@ if(!fbAuth) authResolved=true; /* no auth service to wait for: show Sign in */
 renderAuth();
 loadGallery();
 </script>
+<script>/*LOFI_ENTRANCE_ANIM_V1*/(function(){
+  var reduce=false;
+  try{ reduce=window.matchMedia('(prefers-reduced-motion: reduce)').matches; }catch(e){}
+  if(reduce) return;
+  var views={landing:'view-landing',studio:'view-studio',profile:'view-profile'};
+  var timers={};
+  function play(name){
+    var id=views[name]; if(!id) return;
+    var el=document.getElementById(id); if(!el) return;
+    el.classList.remove('anim-in');
+    void el.offsetWidth; /* restart the animation on re-entry */
+    el.classList.add('anim-in');
+    if(timers[id]) clearTimeout(timers[id]);
+    timers[id]=setTimeout(function(){ el.classList.remove('anim-in'); },1700);
+  }
+  var last=document.documentElement.dataset.view||'landing';
+  play(last);
+  document.body.classList.add('anim-in');
+  setTimeout(function(){ document.body.classList.remove('anim-in'); },1700);
+  if(window.MutationObserver){
+    new MutationObserver(function(){
+      var v=document.documentElement.dataset.view||'landing';
+      if(v!==last){ last=v; play(v); }
+    }).observe(document.documentElement,{attributes:true,attributeFilter:['data-view']});
+  }
+})();</script>
 </body>
 </html>
