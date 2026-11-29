@@ -189,6 +189,8 @@ Then open the local address in your browser. Opening `index.html` as a file will
 | `index.html` | The whole app: landing page, Studio, gallery and profile |
 | `assets/` | Sticker packs, elements and their data file, scene backgrounds, icons |
 | `assets/walrus-pack/` | The Walrus sticker pack and the Sui & Walrus elements |
+| `contracts/` | The `lofi_meme` Move package: source, tests, publish record and build notes |
+| `firestore.rules` | The Firestore security rules for the gallery, votes, profiles and wallet links |
 | `icon.webp` | Studio icon |
 | `vercel.json` | Routing for the clean `/studio`, `/gallery` and `/profile` paths |
 

@@ -1,0 +1,9 @@
+[package]
+name = "lofi_meme"
+edition = "2024.beta"
+
+[dependencies]
+Sui = { git = "https://github.com/MystenLabs/sui.git", subdir = "crates/sui-framework/packages/sui-framework", rev = "framework/testnet" }
+
+[addresses]
+lofi_meme = "0x0"

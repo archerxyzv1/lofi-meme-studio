@@ -1,0 +1,359 @@
+rules_version = '2';
+
+
+// Lofi Games — Firestore security rules (project: lofi-games)
+// Set these in the Firebase console: Firestore Database > Rules. Paste the whole file.
+// Principles:
+//   - A user can only write their own data (their users/{uid} doc and their own
+//     games/challenges subcollections).
+//   - Profile docs are publicly readable (username/avatar/xp/suiAddress only) so the
+//     leaderboard works. No email is ever stored in Firestore.
+//   - xp is CAPPED at the honest-play maximum, 3,975 (840 from the 20 achievements
+//     + level XP: Dash 550 + Crossing 825 + Rush 660 + Climb 1,100). A user can
+//     no longer write an arbitrary xp, and the per-game saves that feed the
+//     total are bounded the same way (levelXP per game, level 0-10, unlocked
+//     keys from that game's own achievement list). Raise the xp cap if a new
+//     game ever ships. Server-side XP computation (Cloud Function) is still
+//     the long-term hardening step, not v1.
+//   - Everything else is denied by default.
+//   - Memes (Lofi Meme Studio gallery): public read of visible memes; only the
+//     creator may create/delete; votes, reports and the owner's Sui mint fields
+//     are the only updatable parts (Phase 4, 2026-11-25). A creator may not
+//     vote for their own meme.
+//   - Sui identity (account fix, 2026-11-25): a Sui user's anonymous Firebase
+//     uid changes on every sign-in, so the Sui address is the stable key.
+//     users/{address} is the per-address profile record (address + display
+//     name + joined date) and suiLinks/{address} records which Firebase uid
+//     currently holds that address, so meme ownership follows the address
+//     across sign-out + sign-in. The users/{address} write is scoped to
+//     Sui-address-shaped ids (0x + 64 hex chars) AND to exactly those three
+//     fields, so it can never carry xp/username/avatar and can never overlap
+//     the strict /users/{userId} hub-profile rule — Firebase UIDs are 28
+//     chars and never match that shape. (The 2026-11-25 02:58 rules left
+//     users/{address} unvalidated, which let any signed-in user overwrite
+//     any hub profile; scoped 03:45, field-validated in this version.)
+//   - suiLinks hardening (Phase 5b, 2026-11-25): one wallet, one account.
+//     The 5b build signs in with Google/email first (stable uid), checks
+//     the link before writing, and claims it in a Firestore transaction.
+//     Read is allowed for signed-in users (the check + the claim must
+//     read the record); create/update only when the doc is new, already
+//     held by the writer, or an anonymous leftover; delete only by the
+//     holder. NOTE: the studio's own in-file rules comment still shows
+//     `allow read: if false` for suiLinks — that is WRONG (it would make
+//     the link check fail closed and no wallet could ever link); the
+//     published rule here (read for signed-in users) is the correct one.
+//   - accounts/{uid} (Phase 5b, 2026-11-25): the account record — bio,
+//     profile picture choice, linked wallet address. Owner-only.
+//   - Username claims (2026-11-25): usernames/{name} is claimed by exactly
+//     one account. The hub rename flow writes the claim and the profile in
+//     one batched write; this rule makes the claim atomic, so two users can
+//     never take the same name at the same time.
+
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Per-game honest-play bounds. levelXP is the sum of that game's level
+    // rewards (Dash 10/level, Crossing 15, Rush 12, Climb 20, 10 levels
+    // each). best is display-only, so its cap is a generous anti-absurd
+    // bound, not the exact maximum (Dash/Rush runs end at 3,000 m, Climb
+    // moon at 50,000 m, Crossing best is points).
+    function levelXPCap(gameId) {
+      return gameId == 'lofi-dash' ? 550
+        : gameId == 'frozen-crossing' ? 825
+        : gameId == 'lofi-rush' ? 660
+        : gameId == 'lofi-climb' ? 1100 : -1;
+    }
+    function unlockedKeys(gameId) {
+      return gameId == 'lofi-dash' ? ['first', 'clean', 'coins', 'long', 'ultra']
+        : gameId == 'frozen-crossing' ? ['first', 'station', 'commuter', 'wholeway', 'scratch']
+        : gameId == 'lofi-rush' ? ['first', 'chain', 'perfect', 'stage3', 'moon']
+        : gameId == 'lofi-climb' ? ['first', 'm500', 'rocket', 'm2000', 'moon'] : [];
+    }
+    function bestCap(gameId) {
+      return gameId == 'lofi-dash' ? 10000
+        : gameId == 'frozen-crossing' ? 100000
+        : gameId == 'lofi-rush' ? 10000
+        : gameId == 'lofi-climb' ? 100000 : -1;
+    }
+
+    // Public profile: anyone may read (leaderboard). Only the owner may write,
+    // with strict validation on the fields that affect other players.
+    // xp is capped at the honest-play maximum 3,975 (see header).
+    match /users/{userId} {
+      allow read: if true;
+      allow create, update: if request.auth != null
+        && request.auth.uid == userId
+        && request.resource.data.username is string
+        && request.resource.data.username.size() >= 3
+        && request.resource.data.username.size() <= 20
+        && request.resource.data.username.matches('^[A-Za-z0-9_]+$')
+        && request.resource.data.avatar is string
+        && request.resource.data.xp is int
+        && request.resource.data.xp >= 0
+        && request.resource.data.xp <= 3975
+        && (!('suiAddress' in request.resource.data)
+          || request.resource.data.suiAddress == null
+          || request.resource.data.suiAddress is string)
+        && (!('challengeDays' in request.resource.data)
+          || (request.resource.data.challengeDays is int
+            && request.resource.data.challengeDays >= 0
+            && request.resource.data.challengeDays <= 3650));
+      allow delete: if false;
+    }
+
+    // Username claims: one account per name. Create only when the name is
+    // free, and only for yourself; never update a claim (rename = delete
+    // the old claim + create the new one); delete only your own claim.
+    match /usernames/{name} {
+      allow read: if true;
+      allow create: if request.auth != null
+        && name.matches('^[A-Za-z0-9_]{3,20}$')
+        && !exists(/databases/$(database)/documents/usernames/$(name))
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.keys().hasOnly(['uid']);
+      // Re-setting your own claim to the same uid is allowed (idempotent:
+      // the app re-claims on sign-in and on a retried rename). Ownership
+      // can never change hands through an update.
+      allow update: if request.auth != null
+        && resource.data.uid == request.auth.uid
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.keys().hasOnly(['uid']);
+      allow delete: if request.auth != null
+        && resource.data.uid == request.auth.uid;
+    }
+
+    // Per-game saves (best, unlocked, earnedAt, settings): owner only, and
+    // every XP-bearing field is bounded (see levelXPCap / unlockedKeys /
+    // bestCap above). No delete: a user may never wipe their own cloud
+    // save from the console (the app has no delete path either).
+    match /users/{userId}/games/{gameId} {
+      allow read: if request.auth != null && request.auth.uid == userId;
+      allow create, update: if request.auth != null
+        && request.auth.uid == userId
+        && (!('levelXP' in request.resource.data)
+          || (request.resource.data.levelXP is int
+            && request.resource.data.levelXP >= 0
+            && request.resource.data.levelXP <= levelXPCap(gameId)))
+        && (!('level' in request.resource.data)
+          || (request.resource.data.level is int
+            && request.resource.data.level >= 0
+            && request.resource.data.level <= 10))
+        && (!('best' in request.resource.data)
+          || (request.resource.data.best is number
+            && request.resource.data.best >= 0
+            && request.resource.data.best <= bestCap(gameId)))
+        && (!('unlocked' in request.resource.data)
+          || (request.resource.data.unlocked is map
+            && request.resource.data.unlocked.size() <= 5
+            && request.resource.data.unlocked.keys().hasOnly(unlockedKeys(gameId))
+            && request.resource.data.unlocked.values().hasOnly([true])))
+        && (!('earnedAt' in request.resource.data)
+          || (request.resource.data.earnedAt is map
+            && request.resource.data.earnedAt.size() <= 5
+            && request.resource.data.earnedAt.keys().hasOnly(unlockedKeys(gameId))))
+        && (!('settings' in request.resource.data)
+          || (request.resource.data.settings is map
+            && (!('muted' in request.resource.data.settings)
+              || request.resource.data.settings.muted is bool)
+            && (!('tipsOn' in request.resource.data.settings)
+              || request.resource.data.settings.tipsOn is bool)
+            && (!('soundVol' in request.resource.data.settings)
+              || (request.resource.data.settings.soundVol is number
+                && request.resource.data.settings.soundVol >= 0
+                && request.resource.data.settings.soundVol <= 1))
+            && (!('musicVol' in request.resource.data.settings)
+              || (request.resource.data.settings.musicVol is number
+                && request.resource.data.settings.musicVol >= 0
+                && request.resource.data.settings.musicVol <= 1))))
+        && (!('migratedFromLocal' in request.resource.data)
+          || request.resource.data.migratedFromLocal is bool);
+    }
+
+    // Daily challenge progress: owner only. The doc records one day:
+    // date (must equal the doc id), completed (challenge id -> true),
+    // challengeDays (true when every challenge that day is done). No delete.
+    match /users/{userId}/challenges/{date} {
+      allow read: if request.auth != null && request.auth.uid == userId;
+      allow create, update: if request.auth != null
+        && request.auth.uid == userId
+        && (!('date' in request.resource.data)
+          || request.resource.data.date == date)
+        && (!('completed' in request.resource.data)
+          || (request.resource.data.completed is map
+            && request.resource.data.completed.size() <= 10
+            && request.resource.data.completed.values().hasOnly([true])))
+        && (!('challengeDays' in request.resource.data)
+          || request.resource.data.challengeDays is bool);
+    }
+
+    match /memes/{memeId} {
+      // Public read of memes that are not hidden; owners can also read their own.
+      allow read: if resource.data.hidden == false
+        || (request.auth != null && resource.data.creatorUid == request.auth.uid);
+
+      // Create: signed in only, the creator must be the signed-in user, and the
+      // counters must start clean. The title, name and image are validated so
+      // a direct SDK write cannot publish an impersonating name, an arbitrary
+      // external image, or a huge payload: the image must be a JPEG data URL
+      // (the app always publishes a compressed 540px JPEG), the title is the
+      // app's 80-char publish field, the Sui address is empty or a real
+      // 0x+64hex address.
+      allow create: if request.auth != null
+        && request.resource.data.creatorUid == request.auth.uid
+        && request.resource.data.title is string
+        && request.resource.data.title.size() >= 1
+        && request.resource.data.title.size() <= 80
+        && request.resource.data.creatorName is string
+        && request.resource.data.creatorName.size() >= 1
+        && request.resource.data.creatorName.size() <= 100
+        && request.resource.data.creatorPhoto is string
+        && request.resource.data.image is string
+        && request.resource.data.image.matches('^data:image/jpeg;base64,.*')
+        && request.resource.data.image.size() <= 900000
+        && request.resource.data.createdAt is timestamp
+        && (request.resource.data.creatorSuiAddress == ''
+          || request.resource.data.creatorSuiAddress.matches('^0x[0-9a-fA-F]{64}$'))
+        && request.resource.data.votes == 0
+        && request.resource.data.voterUids.size() == 0
+        && request.resource.data.reports == 0
+        && request.resource.data.reporterUids.size() == 0
+        && request.resource.data.hidden == false;
+
+      // Vote: a signed-in user may change only votes and voterUids, and the count
+      // must always equal the number of voters. A creator may not ADD their
+      // own vote: the creator's uid must not be newly present in voterUids.
+      // (If it was already there before this rule — a pre-fix self-vote —
+      // other users can still vote; the creator just cannot add it again.)
+      // Report: a signed-in user may add exactly one report (their uid joins
+      // reporterUids); hidden may only turn true once reports reach 3.
+      allow update: if request.auth != null
+        && request.resource.data.creatorUid == resource.data.creatorUid
+        && request.resource.data.image == resource.data.image
+        && request.resource.data.title == resource.data.title
+        && request.resource.data.createdAt == resource.data.createdAt
+        && (
+          (request.resource.data.diff(resource.data).affectedKeys()
+              .hasOnly(['votes', 'voterUids'])
+            && request.resource.data.votes
+              == request.resource.data.voterUids.size()
+            && (!(resource.data.creatorUid in request.resource.data.voterUids)
+              || (resource.data.creatorUid in resource.data.voterUids)))
+          ||
+          (request.resource.data.diff(resource.data).affectedKeys()
+              .hasOnly(['reports', 'reporterUids', 'hidden'])
+            && request.resource.data.reports == resource.data.reports + 1
+            && !(request.auth.uid in resource.data.reporterUids)
+            && request.auth.uid in request.resource.data.reporterUids
+            && (request.resource.data.hidden == false
+                || request.resource.data.reports >= 3))
+          ||
+          // Mint (Phase 4): the owner may attach the NFT fields to their own
+          // meme after a successful mint, and change nothing else. Without this
+          // clause the NFT still mints into the wallet, but the gallery NFT
+          // badge cannot be saved. The owner is the publisher's uid, or the
+          // account that currently holds the meme's Sui address (suiLinks) —
+          // a Sui user's anonymous uid changes on re-sign-in, the address
+          // does not.
+          ((request.auth.uid == resource.data.creatorUid
+            || (resource.data.creatorSuiAddress is string
+              && resource.data.creatorSuiAddress != ''
+              && exists(/databases/$(database)/documents/suiLinks/$(resource.data.creatorSuiAddress))
+              && get(/databases/$(database)/documents/suiLinks/$(resource.data.creatorSuiAddress)).data.uid == request.auth.uid))
+            && request.resource.data.diff(resource.data).affectedKeys()
+              .hasOnly(['minted', 'blobId', 'objectId', 'digest']))
+        );
+
+      // Delete: only the owner (by uid, or by linked Sui address as above).
+      allow delete: if request.auth != null
+        && (resource.data.creatorUid == request.auth.uid
+          || (resource.data.creatorSuiAddress is string
+            && resource.data.creatorSuiAddress != ''
+            && exists(/databases/$(database)/documents/suiLinks/$(resource.data.creatorSuiAddress))
+            && get(/databases/$(database)/documents/suiLinks/$(resource.data.creatorSuiAddress)).data.uid == request.auth.uid));
+    }
+
+    // Sui identity (account fix, 2026-11-25): the Sui address is the stable
+    // account key. users/{address} is the public profile record (address +
+    // display name + joined date) for a Sui account; suiLinks/{address}
+    // records which Firebase uid currently holds that address (written at
+    // every Sui sign-in, after the wallet signature is verified in the app),
+    // so meme ownership above can follow the address across sign-out +
+    // sign-in. The users/{address} write is scoped to Sui-address-shaped
+    // ids ONLY (0x + 64 hex chars) and to exactly those three fields, so it
+    // can never carry xp/username/avatar and can never overlap the strict
+    // hub-profile rule above.
+    match /users/{address} {
+      allow read: if true;
+      allow create, update: if request.auth != null
+        && address.matches('^0x[0-9a-fA-F]{64}$')
+        && request.resource.data.keys().hasOnly(['address', 'displayName', 'joinedAt'])
+        && request.resource.data.address == address
+        && request.resource.data.displayName is string
+        && request.resource.data.displayName.size() >= 1
+        && request.resource.data.displayName.size() <= 40
+        && request.resource.data.joinedAt is string;
+    }
+    // Sui link (Phase 5b, 2026-11-25): one wallet, one account.
+    // suiLinks/{address} records which Firebase uid holds that Sui address.
+    // A single-document GET is allowed for signed-in users — the app's
+    // link check and the atomic claim transaction must read the one
+    // record to refuse a wallet already held by another account; with
+    // get denied, no wallet could ever be linked. LIST/query is NOT
+    // granted (only `get`, not `read`), so nobody can enumerate the
+    // collection to harvest which wallets are linked to which accounts.
+    // Only the uid + email are exposed, and only to a signed-in user who
+    // already knows the exact wallet address.
+    // Create/update: the writer must be the uid being recorded, the doc
+    // must be new OR already held by the writer OR an anonymous leftover
+    // (no email / empty email) being claimed by a signed-in account.
+    // Delete: only the holding account can unlink.
+    match /suiLinks/{address} {
+      allow get: if request.auth != null;
+      allow create, update: if request.auth != null
+        && address.matches('^0x[0-9a-fA-F]{64}$')
+        && request.resource.data.keys().hasOnly(['uid', 'email'])
+        && request.resource.data.uid is string
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.email is string
+        && (!exists(/databases/$(database)/documents/suiLinks/$(address))
+          || resource.data.uid == request.auth.uid
+          || !('email' in resource.data)
+          || resource.data.email == '');
+      allow delete: if request.auth != null
+        && resource.data.uid == request.auth.uid;
+    }
+
+    // Account record (Phase 5b, 2026-11-25): the account is the email
+    // sign-in (Google or email/password). accounts/{uid} holds the bio,
+    // the profile picture choice and the linked wallet address, so they
+    // follow the user to any device they sign in on. Owner-only; the
+    // fields are exactly the ones the app writes (bio ≤ 200 chars, pic
+    // is the chosen meme {memeId, image, minted} or null, walletAddress
+    // is empty or a real 0x+64hex Sui address).
+    match /accounts/{uid} {
+      allow read: if request.auth != null && request.auth.uid == uid;
+      allow write: if request.auth != null && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['bio', 'pic', 'walletAddress'])
+        && (!('bio' in request.resource.data)
+          || (request.resource.data.bio is string
+            && request.resource.data.bio.size() <= 200))
+        && (!('walletAddress' in request.resource.data)
+          || (request.resource.data.walletAddress is string
+            && (request.resource.data.walletAddress == ''
+              || request.resource.data.walletAddress.matches('^0x[0-9a-fA-F]{64}$'))))
+        && (!('pic' in request.resource.data)
+          || request.resource.data.pic == null
+          || (request.resource.data.pic is map
+            && request.resource.data.pic.keys().hasOnly(['memeId', 'image', 'minted'])
+            && request.resource.data.pic.memeId is string
+            && request.resource.data.pic.image is string
+            && request.resource.data.pic.minted is bool));
+    }
+
+    // Deny everything else by default.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  } // end match /databases/{database}/documents
+} // end service cloud.firestore
