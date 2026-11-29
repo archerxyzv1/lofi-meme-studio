@@ -3641,8 +3641,23 @@ function memeCard(m,idx){
   if(own){
     if(m.minted){
       var view=document.createElement('a'); view.className="g-act"; view.style.textDecoration="none";
-      view.href="https://suiscan.xyz/testnet/object/"+m.objectId; view.target="_blank"; view.rel="noopener";
+      view.target="_blank"; view.rel="noopener";
       view.textContent="View NFT";
+      if(isSuiObjectId(m.objectId)){
+        view.href="https://suiscan.xyz/testnet/object/"+m.objectId;
+      } else if(m.digest){
+        /* Minted while the object-id capture was broken: the doc kept the
+           mint digest but no object id, and the old link opened an empty
+           Suiscan object page (404). Point at the mint transaction, which
+           always exists, and resolve the real NFT id from it in the
+           background; the link upgrades itself to the NFT page and the id
+           is saved back onto the doc for next time. */
+        view.href=MINT_CFG.explorer+"/tx/"+m.digest;
+        resolveMintedObjectId(m,view);
+      } else {
+        var waddr=linkedSuiAddress();
+        if(waddr) view.href=MINT_CFG.explorer+"/account/"+waddr;
+      }
       acts.appendChild(view);
     } else {
       var mint=document.createElement('button'); mint.type="button"; mint.className="g-act";
@@ -4034,33 +4049,80 @@ function executeMintTx(tx){
         if(!grpc) throw new Error("Could not reach the Sui network. Try again.");
         return grpc.executeTransaction({transaction:signed.bytes, signatures:[signed.signature], include:{effects:true, objectTypes:true}})
           .then(function(r){
-            var d=(r&&r.digest)||(r&&r.transaction&&r.transaction.digest)||"";
+            var d=(r&&r.digest)||(r&&r.Transaction&&r.Transaction.digest)||(r&&r.transaction&&r.transaction.digest)||"";
             return {digest:d, raw:r};
           });
       });
   }
   return Promise.reject(new Error("This wallet cannot send transactions. Try a different wallet."));
 }
+function isSuiObjectId(v){ return typeof v==="string"&&/^0x[0-9a-fA-F]{64}$/.test(v); }
 function findMintedObjectId(res){
   try{
-    if(res&&res.objectTypes){
-      for(var id in res.objectTypes){ if(String(res.objectTypes[id]).indexOf("::lofi_meme::Meme")>-1) return id; }
-    }
-    var eff=res&&res.effects;
+    /* @mysten/sui 3.x gRPC calls (getTransaction / waitForTransaction /
+       executeTransaction) wrap the transaction in a $kind envelope:
+       { $kind:"Transaction", Transaction:{ effects, objectTypes, ... } }.
+       The parsed effects' changedObjects carry no objectType field either;
+       types live only in the objectTypes map. Reading res.effects /
+       res.objectTypes at the top level (the old code) therefore always
+       missed, every mint saved objectId:"" and the gallery's View NFT link
+       opened an empty Suiscan object page (404). Unwrap first. */
+    var tx=res;
+    if(tx&&(tx.Transaction||tx.FailedTransaction)) tx=tx.Transaction||tx.FailedTransaction;
+    if(!tx) return "";
+    var types=tx.objectTypes||{};
+    for(var id in types){ if(String(types[id]).indexOf("::lofi_meme::Meme")>-1) return id; }
+    var eff=tx.effects;
     if(eff&&eff.changedObjects){
+      var created="";
       for(var i=0;i<eff.changedObjects.length;i++){
         var co=eff.changedObjects[i];
-        if(co.objectType&&String(co.objectType).indexOf("::lofi_meme::Meme")>-1) return co.objectId;
+        var t=co.objectType||types[co.objectId]||"";
+        if(t&&String(t).indexOf("::lofi_meme::Meme")>-1) return co.objectId;
+        if(!created&&co.idOperation==="Created"&&(!eff.gasObject||eff.gasObject.objectId!==co.objectId)) created=co.objectId;
       }
+      if(created) return created;
     }
     if(eff&&eff.created){
       for(var j=0;j<eff.created.length;j++){
         var cr=eff.created[j];
         if(cr.reference&&cr.reference.objectId) return cr.reference.objectId;
+        if(typeof cr==="string"&&isSuiObjectId(cr)) return cr;
       }
     }
   }catch(e){}
   return "";
+}
+/* Repair path for memes minted while findMintedObjectId was broken: their
+   gallery doc kept the mint digest but objectId stayed "". Resolve the NFT
+   object id from the mint transaction, save it back onto the doc (owner-only
+   mint-fields update, same clause the mint flow itself uses) and, when an
+   anchor element is passed, upgrade its href from the transaction page to
+   the NFT page. Resolves "" when the id cannot be recovered. */
+function resolveMintedObjectId(m,anchor){
+  if(isSuiObjectId(m.objectId)) return Promise.resolve(m.objectId);
+  if(!m.digest) return Promise.resolve("");
+  return new Promise(function(done){
+    whenSuiLibs(function(ok){
+      var grpc=ok?mintGrpc():null;
+      if(!grpc){ done(""); return; }
+      var p=null;
+      try{
+        if(typeof grpc.getTransaction==="function") p=grpc.getTransaction({digest:m.digest, include:{effects:true, objectTypes:true}});
+        else if(typeof grpc.waitForTransaction==="function") p=grpc.waitForTransaction({digest:m.digest, include:{effects:true, objectTypes:true}});
+      }catch(e){ p=null; }
+      if(!p){ done(""); return; }
+      p.then(function(res){
+        var oid=findMintedObjectId(res);
+        if(oid){
+          m.objectId=oid; syncMemeAcross(m);
+          if(anchor) anchor.href="https://suiscan.xyz/testnet/object/"+oid;
+          if(fbDb&&fbUser&&isOwnMeme(m)) fbDb.collection('memes').doc(m.id).update({objectId:oid}).catch(function(){});
+        }
+        done(oid||"");
+      }).catch(function(){ done(""); });
+    });
+  });
 }
 function waitForMint(digest,firstRes){
   var fromFirst={objectId:findMintedObjectId(firstRes)};
